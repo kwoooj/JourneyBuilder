@@ -5,6 +5,7 @@ import { fmtKRW } from '@/utils/format'
 
 defineProps({
   compact: { type: Boolean, default: false },
+  readOnly: { type: Boolean, default: false },
 })
 
 const reportStore = useReportStore()
@@ -120,10 +121,11 @@ async function recalculate() {
     <header class="panel-header">
       <div>
         <h2>은퇴 시뮬레이션</h2>
-        <p class="subtitle">결과는 서버에 저장하지 않으며 화면을 새로 열 때 최신 정보로 다시 계산합니다.</p>
+        <p v-if="readOnly" class="subtitle">가상 입력으로 계산한 기준 결과입니다. 입력 변경 후 계산 데이터를 다시 생성해 주세요.</p>
+        <p v-else class="subtitle">결과는 서버에 저장하지 않으며 화면을 새로 열 때 최신 정보로 다시 계산합니다.</p>
       </div>
       <button
-        v-if="reportStore.activeSessionId"
+        v-if="reportStore.activeSessionId && !readOnly"
         class="secondary-button"
         type="button"
         :disabled="reportStore.simulationLoading"
@@ -161,7 +163,7 @@ async function recalculate() {
           <span>변경 성공확률</span>
           <strong>{{ probability(comparison?.success_probability) }}</strong>
           <small v-if="comparison">최종 잔액 P50 {{ fmtKRW(comparison.final_balance_percentiles.p50) }}</small>
-          <small v-else>조건을 조절하고 다시 계산해 보세요.</small>
+          <small v-else>{{ readOnly ? '개발 미리보기는 기준 결과만 표시합니다.' : '조건을 조절하고 다시 계산해 보세요.' }}</small>
         </article>
         <article class="result-card delta">
           <span>성공확률 차이</span>
@@ -170,7 +172,7 @@ async function recalculate() {
         </article>
       </div>
 
-      <form class="controls" @submit.prevent="recalculate">
+      <form v-if="!readOnly" class="controls" @submit.prevent="recalculate">
         <label>
           <span>월 총 적립액</span>
           <input v-model.number="monthlySavings" type="number" min="0" step="1">
@@ -237,6 +239,9 @@ async function recalculate() {
 
     <div v-else-if="reportStore.simulationError" class="state-card error" role="alert">
       {{ reportStore.simulationError.message }}
+      <ul v-if="issues.length">
+        <li v-for="issue in issues" :key="`${issue.field}-${issue.code}`">{{ issue.message }}</li>
+      </ul>
     </div>
   </section>
 </template>

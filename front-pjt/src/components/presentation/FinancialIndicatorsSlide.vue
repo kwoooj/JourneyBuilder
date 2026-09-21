@@ -2,7 +2,6 @@
 import { computed } from 'vue'
 import { useReportStore } from '@/stores/report'
 import FinancialGaugeEcharts from '@/components/charts/FinancialGaugeEcharts.vue'
-import { makeIndicator } from '@/components/charts/financialIndicatorSchema'
 
 const reportStore = useReportStore()
 
@@ -13,11 +12,10 @@ const GROUP_LABEL = { cashflow: '현금흐름', assets: '자산', risk: '리스�
 const groups = computed(() => {
   const data = fi.value
   if (!data) return []
-  const age = data.age
-  return Object.entries(data.groups).map(([key, items]) => ({
+  return Object.entries(data.groups ?? {}).map(([key, items]) => ({
     key,
     label: GROUP_LABEL[key] ?? key,
-    items: items.map(i => makeIndicator(i.key, i.value, age)),
+    items,
   }))
 })
 </script>

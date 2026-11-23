@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import unittest
+from unittest.mock import patch
 
 from tests.instrumentation import fake_instrumentation
 
@@ -35,7 +36,6 @@ class FakeAgentGraph:
                         "type": "form_change",
                         "target": "draft_form",
                         "user_requested": True,
-                        "confidence": 1.0,
                         "changes": [{
                             "section": "basic_info",
                             "path": "monthly_income",
@@ -85,6 +85,50 @@ FIELD_SPEC = {
 
 @unittest.skipUnless(LANGGRAPH_AVAILABLE, "LangGraph runtime image에서 실행")
 class GraphExecutionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_disconnected_error_review_never_runs_for_chat_or_save(self) -> None:
+        from graph.agent_registry import default_agent_graphs
+        from graph.builder import build_graph
+
+        # 실제 기본 등록을 검사하면서 다른 Agent의 provider 초기화는 피한다.
+        from types import SimpleNamespace
+        with patch.dict("sys.modules", {"agents": SimpleNamespace(**{
+            name: SimpleNamespace(graph=agent)
+            for name, agent in all_agent_graphs().items()
+        })}):
+            agents = default_agent_graphs()
+        self.assertIsNone(agents["error_review"])
+
+        for mode in ("chat", "error_review"):
+            with self.subTest(mode=mode):
+                graph = build_graph(
+                    None,
+                    response_composer=None,
+                    instrumentation=fake_instrumentation()[0],
+                    planner=FakePlanner({"tasks": [{
+                        "id": "review",
+                        "type": "review_validation_error",
+                        "description": "현재 입력값 검토",
+                        "depends_on": [],
+                        "bindings": {},
+                    }]}),
+                    agent_graphs=agents,
+                )
+                result = await graph.ainvoke({
+                    "request_id": f"paused-review-{mode}",
+                    "message": "현재 입력값을 검토해 주세요.",
+                    "step_id": "basic-info",
+                    "request_mode": mode,
+                    "customer_info": {"saved_data": {}, "current_form": {}},
+                })
+                review_results = list(result["task_results"].values())
+                self.assertEqual(len(review_results), 1)
+                self.assertEqual(review_results[0]["status"], "failed")
+                self.assertEqual(review_results[0]["reason_code"], "executor_unavailable")
+                self.assertNotIn("review", result["output"])
+                for agent in agents.values():
+                    if agent is not None:
+                        self.assertEqual(agent.calls, [])
+
     async def test_presentation_entry_bypasses_planner_and_routes_directly_to_chart(self) -> None:
         from graph.builder import build_graph
 
@@ -94,6 +138,7 @@ class GraphExecutionTests(unittest.IsolatedAsyncioTestCase):
         agents = all_agent_graphs()
         graph = build_graph(
             None,
+            response_composer=None,
             instrumentation=fake_instrumentation()[0],
             planner=planner_must_not_run,
             agent_graphs=agents,
@@ -109,6 +154,7 @@ class GraphExecutionTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result["route_plan"]["tasks"][0]["type"], "interpret_chart")
         self.assertEqual(len(agents["chart_interpret"].calls), 1)
+        self.assertEqual(result["output"]["presentation_entry_status"], "succeeded")
 
     async def test_elicit_is_a_plain_context_aware_agent(self) -> None:
         from graph.builder import build_graph
@@ -122,6 +168,7 @@ class GraphExecutionTests(unittest.IsolatedAsyncioTestCase):
         agents = all_agent_graphs()
         graph = build_graph(
             None,
+            response_composer=None,
             instrumentation=fake_instrumentation()[0],
             planner=FakePlanner({
                 "tasks": [{
@@ -171,6 +218,7 @@ class GraphExecutionTests(unittest.IsolatedAsyncioTestCase):
                 instrumentation, sink = fake_instrumentation()
                 graph = build_graph(
                     None,
+                    response_composer=None,
                     instrumentation=instrumentation,
                     planner=unavailable_planner,
                     agent_graphs=agents,
@@ -182,17 +230,15 @@ class GraphExecutionTests(unittest.IsolatedAsyncioTestCase):
                     "customer_info": {"saved_data": {}, "current_form": {}},
                 })
 
-                self.assertEqual(result["output"]["response"], "qa 응답")
-                self.assertEqual(result["route_plan"]["tasks"][0]["type"], "answer_question")
-                self.assertEqual(
-                    result["route_plan"]["tasks"][0]["route"]["executor"],
-                    "qa",
-                )
-                self.assertEqual(len(agents["qa"].calls), 1)
+                self.assertIn("실행 계획", result["output"]["response"])
+                self.assertIsNone(result["output"]["action"])
+                self.assertEqual(result["route_plan"]["tasks"], [])
+                self.assertEqual(result["plan_issues"][0]["code"], "PLANNER_ERROR")
+                self.assertEqual(sum(len(agent.calls) for agent in agents.values()), 0)
                 planner_terminal = next(
                     event
                     for event in sink.runtime_events
-                    if event.stage.value == "planner" and event.status.value == "succeeded"
+                    if event.stage.value == "planner" and event.status.value == "failed"
                 )
                 components = {
                     item["component"]
@@ -283,11 +329,11 @@ class GraphExecutionTests(unittest.IsolatedAsyncioTestCase):
 
         graph = build_graph(
             None,
+            response_composer=None,
             instrumentation=fake_instrumentation()[0],
             planner=planner,
             agent_graphs=agents,
             tool_executors={"lookup_reference_value": lookup},
-            response_composer=None,
         )
         result = await graph.ainvoke({
             "request_id": "req-1",
@@ -311,6 +357,7 @@ class GraphExecutionTests(unittest.IsolatedAsyncioTestCase):
         agents = all_agent_graphs()
         graph = build_graph(
             None,
+            response_composer=None,
             instrumentation=fake_instrumentation()[0],
             planner=FakePlanner({"tasks": []}),
             agent_graphs=agents,
@@ -339,6 +386,7 @@ class GraphExecutionTests(unittest.IsolatedAsyncioTestCase):
         instrumentation, sink = fake_instrumentation()
         graph = build_graph(
             None,
+            response_composer=None,
             instrumentation=instrumentation,
             planner=FakePlanner({"tasks": []}),
             agent_graphs=all_agent_graphs(),

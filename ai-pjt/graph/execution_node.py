@@ -42,6 +42,8 @@ def build_execution_node(
             request_id=str(state.get("request_id") or "request-unknown"),
             instrumentation=observed,
             response_composer=response_composer,
+            question=str(state.get("message") or ""),
+            conversation_context=route_plan.get("conversation_context", {}),
         )
         return {
             "task_results": report.task_results,

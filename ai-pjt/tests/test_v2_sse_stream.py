@@ -1,9 +1,12 @@
+import asyncio
 import json
+from copy import deepcopy
 from hashlib import sha256
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 
@@ -136,6 +139,37 @@ class FakeV2Graph:
         }
 
 
+class ProgressV2Graph:
+    async def astream_events(self, input_data, *, config, version):
+        for node in ("plan", "execute"):
+            yield {
+                "event": "on_chain_start",
+                "metadata": {"langgraph_node": node},
+                "data": {},
+            }
+        await asyncio.sleep(0.02)
+        for node in ("validate", "persist_context"):
+            yield {
+                "event": "on_chain_start",
+                "metadata": {"langgraph_node": node},
+                "data": {},
+            }
+        yield {
+            "event": "on_chain_end",
+            "parent_ids": [],
+            "data": {
+                "output": {
+                    "conversation_context": EMPTY_CONTEXT,
+                    "output": {
+                        "response": "안녕하세요",
+                        "step_id": "general",
+                        "action": None,
+                    },
+                }
+            },
+        }
+
+
 class FailingV2Graph:
     async def astream_events(self, input_data, *, config, version):
         yield {
@@ -220,7 +254,65 @@ class V2SSEStreamTests(IsolatedAsyncioTestCase):
         self.assertEqual(frames[-1][1]["output"]["response"], "안녕하세요")
         self.assertIn("completed_at", frames[-1][1])
 
-    @patch("transport.chat_service.get_callbacks", return_value=[])
+    @patch("main.get_callbacks", return_value=[])
+    async def test_opt_in_stream_emits_public_stages_and_heartbeats(self, _callbacks):
+        frames = [
+            parse_frame(frame)
+            async for frame in _stream_v2_chat_events(
+                ProgressV2Graph(),
+                FakeContextAPI(),
+                v2_request(),
+                fake_callback_masker(),
+                progress_events=True,
+                heartbeat_interval_seconds=0.005,
+            )
+        ]
+
+        self.assertEqual(frames[0][0], "start")
+        self.assertEqual(frames[-1][0], "done")
+        progress = [data for event, data in frames if event == "progress"]
+        self.assertEqual(
+            [data["phase"] for data in progress],
+            ["preparing", "planning", "executing", "validating", "saving"],
+        )
+        nonterminal = [
+            data for event, data in frames if event in {"progress", "heartbeat"}
+        ]
+        self.assertEqual(
+            [data["event_seq"] for data in nonterminal],
+            list(range(1, len(nonterminal) + 1)),
+        )
+        self.assertTrue(any(event == "heartbeat" for event, _ in frames))
+        self.assertNotIn("percent", str(nonterminal))
+        self.assertNotIn("은퇴 준비를 알려줘", str(nonterminal))
+
+    @patch("main.get_callbacks", return_value=[])
+    async def test_terminal_replay_does_not_replay_progress(self, _callbacks):
+        context = FakeContextAPI()
+        context.terminal = {
+            "contract_version": "2.0",
+            "request_id": "ai_req_v2_stream",
+            "session_id": 12,
+            "thread_id": "user-3-session-12",
+            "status": "completed",
+            "completed_at": "2026-09-17T00:00:00Z",
+            "output": {"response": "재생 응답"},
+        }
+
+        frames = [
+            parse_frame(frame)
+            async for frame in _stream_v2_chat_events(
+                FakeV2Graph(),
+                context,
+                v2_request(),
+                fake_callback_masker(),
+                progress_events=True,
+            )
+        ]
+
+        self.assertEqual([event for event, _ in frames], ["start", "done"])
+
+    @patch("main.get_callbacks", return_value=[])
     async def test_stream_emits_one_request_root_lifecycle_with_io(self, _callbacks):
         instrumentation, sink = fake_instrumentation()
 
@@ -324,7 +416,14 @@ class V2SSEEndpointTests(IsolatedAsyncioTestCase):
         app.state.terminal_masker = fake_terminal_masker()
         app.state.instrumentation = fake_instrumentation()[0]
 
-    async def _post(self, payload, authorization=None, *, sign=True):
+    async def _post(
+        self,
+        payload,
+        authorization=None,
+        *,
+        sign=True,
+        progress_events_version=None,
+    ):
         if sign and isinstance(payload, dict) and payload:
             unsigned = {key: value for key, value in payload.items() if key != "payload_digest"}
             payload = {
@@ -339,6 +438,8 @@ class V2SSEEndpointTests(IsolatedAsyncioTestCase):
         headers = {"Accept": "text/event-stream"}
         if authorization is not None:
             headers["Authorization"] = authorization
+        if progress_events_version is not None:
+            headers["X-AI-Progress-Events"] = progress_events_version
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://ai",
@@ -350,6 +451,65 @@ class V2SSEEndpointTests(IsolatedAsyncioTestCase):
 
         self.assertEqual(response.status_code, 401)
         self.assertEqual(response.json()["error"]["code"], "SERVICE_UNAUTHORIZED")
+
+    @patch("transport.chat_service.get_callbacks", return_value=[])
+    async def test_browser_mindset_forms_reach_real_graph_without_model_calls(self, _callbacks):
+        from agents.elicit import service
+        from agents.elicit.builder import build_graph as build_elicit
+        from core.mindset_elicitation import opening_question
+        from graph.builder import build_graph
+        from tests.test_graph_execution import all_agent_graphs
+
+        fixture = json.loads((Path(__file__).resolve().parents[2]
+                              / "contract-fixtures/ai-lifecycle/v2/mindset-elicitation.json").read_text())
+        planner = Mock(side_effect=AssertionError("start must not call planner"))
+        composer = AsyncMock(side_effect=AssertionError("start must not call composer"))
+        agents = all_agent_graphs()
+        agents["elicit"] = build_elicit()
+        app.state.chat_graph = build_graph(
+            None, planner=planner, response_composer=composer, agent_graphs=agents,
+            instrumentation=fake_instrumentation()[0],
+        )
+        for case in fixture["form_cases"]:
+            with self.subTest(case=case["id"]):
+                app.state.context_api = FakeContextAPI()
+                app.state.context_api.read_context = AsyncMock(return_value=deepcopy(EMPTY_CONTEXT))
+                payload = v2_request().model_dump(mode="json")
+                payload.update(
+                    step_id=fixture["step_id"], request_mode=fixture["request_mode"],
+                    elicitation_state=fixture["request_cases"][0]["state"],
+                    customer_info={"saved_data": {}, "current_form": case["current_form"]},
+                )
+                with patch("main.settings.ai_service_bearer_token", "test-token"), \
+                     patch.object(service, "collect_answer", new_callable=AsyncMock) as model:
+                    response = await self._post(payload, authorization="Bearer test-token")
+                    model.assert_not_awaited()
+                self.assertEqual(response.status_code, 200, response.text)
+                events = [parse_frame(frame) for frame in response.text.strip().split("\n\n")]
+                self.assertEqual([event for event, _ in events], ["start", "done"])
+                output = events[-1][1]["output"]
+                self.assertEqual(output["response"], opening_question("values", payload["customer_info"]))
+                self.assertEqual(output["elicitation"]["summary"], case["summary"])
+                self.assertEqual(output["elicitation"]["answer_count"], 0)
+                self.assertIsNone(output["action"])
+        planner.assert_not_called()
+        composer.assert_not_awaited()
+
+    async def test_model_level_mindset_errors_return_422_instead_of_crashing(self):
+        for value in (42, False, [], {}):
+            with self.subTest(value=value):
+                payload = v2_request().model_dump(mode="json")
+                payload.update(
+                    step_id="financial-mindset", request_mode="mindset_elicitation",
+                    elicitation_state={"event": "start", "field": "values",
+                                       "answer_count": 0, "completed_fields": []},
+                    customer_info={"saved_data": {}, "current_form": {"values": value}},
+                )
+                with patch("main.settings.ai_service_bearer_token", "test-token"):
+                    response = await self._post(payload, authorization="Bearer test-token")
+                self.assertEqual(response.status_code, 422)
+                self.assertEqual(response.json()["error"]["code"], "REQUEST_SCHEMA_INVALID")
+                self.assertNotIn("current mindset summary", response.text)
 
     @patch("transport.chat_service.get_callbacks", return_value=[])
     async def test_valid_request_returns_v2_event_stream(self, _callbacks):
@@ -366,6 +526,31 @@ class V2SSEEndpointTests(IsolatedAsyncioTestCase):
         self.assertNotIn("event: delta", response.text)
         self.assertIn("event: done", response.text)
         self.assertIn('"contract_version":"2.0"', response.text)
+
+    @patch("main.get_callbacks", return_value=[])
+    async def test_progress_capability_is_explicitly_negotiated(self, _callbacks):
+        app.state.chat_graph = ProgressV2Graph()
+        with patch("main.settings.ai_service_bearer_token", "test-token"):
+            response = await self._post(
+                v2_request().model_dump(mode="json"),
+                authorization="Bearer test-token",
+                progress_events_version="v1",
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("event: progress", response.text)
+        self.assertNotIn("percent", response.text)
+
+    async def test_unknown_progress_capability_is_rejected(self):
+        with patch("main.settings.ai_service_bearer_token", "test-token"):
+            response = await self._post(
+                v2_request().model_dump(mode="json"),
+                authorization="Bearer test-token",
+                progress_events_version="v2",
+            )
+
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.json()["error"]["code"], "REQUEST_SCHEMA_INVALID")
 
     async def test_payload_digest_mismatch_is_rejected_before_graph_execution(self):
         with patch("main.settings.ai_service_bearer_token", "test-token"):

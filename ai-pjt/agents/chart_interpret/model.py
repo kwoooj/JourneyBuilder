@@ -19,28 +19,34 @@ async def explain_chart(
     payload: Mapping[str, Any],
     *,
     entry: bool,
+    previous_response: str = "",
+    feedback: tuple[str, ...] = (),
 ) -> str:
     try:
         knowledge = load_chart_knowledge(
             str(state["step_id"]),
             payload.get("knowledge_scope", {}).get("source_ids"),
+            question="" if entry else str(state["message"]),
         )
     except ChartKnowledgeError:
-        knowledge = "승인 문서 주입을 확인할 수 없어 payload 사실만 설명합니다."
+        knowledge = ""
 
     result = await secure_ainvoke(
         llm,
         prompt_messages(CHART_PROMPT, {
             "user_request": state["message"],
-            "chart_payload": payload,
-            "approved_chart_knowledge": knowledge,
+            "chart_facts": payload,
+            "chart_guide": knowledge,
             "response_mode": "initial_entry" if entry else "detail",
-        }),
+            "previous_response": previous_response,
+            "feedback": list(feedback),
+        }, step_id=state["step_id"]),
         purpose=ModelPurpose.CHART_INTERPRET,
         operation_name="chart_interpret.generate",
         sensitive_payload={
             "message": state["message"],
-            "chart_payload": payload,
+            "chart_facts": payload,
+            "previous_response": previous_response,
         },
         prompt=CHART_PROMPT,
     )

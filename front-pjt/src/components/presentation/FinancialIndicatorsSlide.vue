@@ -5,9 +5,17 @@ import FinancialGaugeEcharts from '@/components/charts/FinancialGaugeEcharts.vue
 
 const reportStore = useReportStore()
 
-const fi = computed(() => reportStore.reports?.['financial-indicators'])
+// 서버가 실제로 계산한 리포트 본문은 지표별 평면 키로 오고, 시드 글·목업은 groups 형태다.
+// 그리기 직전에 두 모양을 groups 로 맞춘다 — 이미 저장된 글도 다시 만들지 않고 그대로 그려진다
+const fi = computed(() => toIndicatorGroups(
+  props.data ?? reportStore.reports?.['financial-indicators'],
+))
 
 const GROUP_LABEL = { cashflow: '현금흐름', assets: '자산', risk: '리스크 대비' }
+
+// 표시 순서는 라벨 맵 순서로 고정한다 — 글에 첨부된 스냅샷은 jsonb 로 저장돼
+// 키 순서가 보존되지 않아 들어온 순서를 믿으면 리스크 대비가 먼저 뜨기도 한다
+const GROUP_ORDER = Object.keys(GROUP_LABEL)
 
 const groups = computed(() => {
   const data = fi.value

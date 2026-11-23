@@ -9,28 +9,35 @@ from typing import Any
 from graph.runtime_types import RuntimeExecutor
 from graph.task_contracts import failed_task_result
 from tools.output_policy import validate_form_update_contract
+from tools.agent_tools import bind_agent_tools
+from tools.runtime import FunctionToolRuntime
 
 
 def default_agent_graphs() -> dict[str, Any]:
     """Load provider-dependent Agent packages only at graph build time."""
 
-    from agents import chart_interpret, elicit, error_review, input_assist, qa
+    from agents import chart_interpret, elicit, input_assist, qa
 
     return {
         "qa": qa.graph,
         "input_assist": input_assist.graph,
         "elicit": elicit.graph,
-        "error_review": error_review.graph,
+        # 운영 일시 중지: 재개 시 error_review.graph를 다시 연결한다.
+        "error_review": None,
         "chart_interpret": chart_interpret.graph,
     }
 
 
-def build_agent_executor(agent_name: str, agent_graph: Any) -> RuntimeExecutor:
+def build_agent_executor(
+    agent_name: str, agent_graph: Any, *, tool_runtime: FunctionToolRuntime | None = None,
+) -> RuntimeExecutor:
     """Adapt one Agent package graph to the runtime executor contract."""
 
     async def execute(payload: dict[str, Any]) -> Mapping[str, Any]:
         task = payload["task"]
         task_id = str(task.get("id", "task-unknown"))
+        if agent_graph is None:
+            return failed_task_result(task_id, "executor_unavailable")
         agent_state = {
             "message": payload["message"],
             "step_id": payload["step_id"],
@@ -38,12 +45,14 @@ def build_agent_executor(agent_name: str, agent_graph: Any) -> RuntimeExecutor:
             "task_input": deepcopy(payload["task_input"]),
             "chart_payload": payload.get("chart_payload"),
             "request_mode": payload.get("request_mode", "chat"),
+            "elicitation_state": deepcopy(payload.get("elicitation_state")),
             "conversation_context": deepcopy(
                 payload.get("conversation_context", {})
             ),
             "request_id": payload.get("request_id"),
         }
-        result = await agent_graph.ainvoke(agent_state)
+        with bind_agent_tools(tool_runtime, agent_name, payload):
+            result = await agent_graph.ainvoke(agent_state)
         if (
             agent_name == "input_assist"
             and isinstance(result, Mapping)
@@ -74,6 +83,8 @@ def build_agent_executor(agent_name: str, agent_graph: Any) -> RuntimeExecutor:
         }
         if isinstance(output.get("review"), Mapping):
             task_result["review"] = deepcopy(dict(output["review"]))
+        if isinstance(output.get("elicitation"), Mapping):
+            task_result["elicitation"] = deepcopy(dict(output["elicitation"]))
         return task_result
 
     return execute

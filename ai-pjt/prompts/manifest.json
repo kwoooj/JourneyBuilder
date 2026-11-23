@@ -1,23 +1,606 @@
 {
-  "release": "2026-09-18.2",
+  "release": "2026-09-27.2",
   "prompts": [
-    {"id":"aggregator.compose","version":"3.0.0","sha256":"ca021736c33a56d7fad611ec91b7eb388b2be2665d135d79e1dd676d2f9790f7","purpose":"aggregator","output_schema":"aggregator_model_output","owner":"ai-team","risk":"financial_explanation","input_sections":[{"key":"step_id","label":"현재 화면"},{"key":"response_blocks","label":"검증된 작업 결과"}]},
-    {"id":"chart_interpret.explain","version":"3.0.0","sha256":"035d79a4cca99116a5545428d240935bba1c41f4af0b45db3dcb6c3bdd20eaea","purpose":"chart_interpret","output_schema":null,"owner":"ai-team","risk":"financial_explanation","input_sections":[{"key":"user_request","label":"사용자 요청"},{"key":"response_mode","label":"설명 방식"},{"key":"chart_payload","label":"검증된 차트 정보"},{"key":"approved_chart_knowledge","label":"승인된 설명 자료"}]},
-    {"id":"elicit.respond","version":"3.0.0","sha256":"11a2c9c29487c7c3a6a6a7268c6373ef3ff67e2319818a50d6fb006090a095cf","purpose":"elicit","output_schema":null,"owner":"ai-team","risk":"standard","input_sections":[{"key":"conversation_context","label":"이전 대화 문맥"},{"key":"user_message","label":"현재 사용자 메시지"}]},
-    {"id":"error_review.analyze","version":"3.0.0","sha256":"3daa7d262a10bc6d5bd217c15ad2434668151b95d0cd2c1fcaef7e976fc5d314","purpose":"error_review","output_schema":"review_result","owner":"ai-team","risk":"financial_review","input_sections":[{"key":"step_id","label":"현재 화면"},{"key":"current_form","label":"현재 입력값"},{"key":"field_registry","label":"검토 가능한 항목"},{"key":"manual_id","label":"승인된 검토 자료"},{"key":"manual_version","label":"검토 자료 버전"},{"key":"manual_text","label":"승인된 검토 규칙"}]},
-    {"id":"input_assist.classify","version":"3.0.0","sha256":"d35c598067b17a501f70bdefb7ab034dc7628f8581e8d94cc8eed793265610ed","purpose":"input_assist","output_schema":"classify_result","owner":"ai-team","risk":"form_change","input_sections":[{"key":"message","label":"사용자 요청"},{"key":"step_id","label":"현재 화면"}]},
-    {"id":"input_assist.identify","version":"3.0.0","sha256":"a6f074f47c545d08f993e14f6e1027414a104ea7fa9a6f847318e3b211682c41","purpose":"input_assist","output_schema":"identify_result","owner":"ai-team","risk":"form_change","input_sections":[{"key":"message","label":"사용자 요청"},{"key":"step_id","label":"현재 화면"},{"key":"classification","label":"분류된 변경 의도"},{"key":"user_requested_change","label":"명시적 변경 요청 여부"},{"key":"current_form","label":"현재 입력값"},{"key":"field_registry","label":"변경 가능한 항목"}]},
-    {"id":"input_assist.merge","version":"3.0.0","sha256":"66a7bcb8726731c471f6453fa33a15ce5716aae0ce7a7ac164874c424e7d9870","purpose":"input_assist","output_schema":null,"owner":"ai-team","risk":"form_change","input_sections":[{"key":"message","label":"사용자 요청"},{"key":"step_id","label":"현재 화면"},{"key":"user_requested_change","label":"명시적 변경 요청 여부"},{"key":"results","label":"항목별 처리 결과"}]},
-    {"id":"input_assist.resolve","version":"3.0.0","sha256":"89884e6c5ad794715196b74e74d2a8175a68b08b488dd21ff2835edb06574401","purpose":"input_assist","output_schema":"resolve_result","owner":"ai-team","risk":"form_change","input_sections":[{"key":"user_excerpt","label":"사용자 표현"},{"key":"field_spec","label":"입력할 항목"},{"key":"operation","label":"변경 방식"},{"key":"intent_instruction","label":"현재 의도에 적용할 규칙"},{"key":"hint","label":"재검토할 점"}]},
-    {"id":"input_assist.validate_resolution","version":"3.0.0","sha256":"b04785b7b79d3fd555e46a7957ed54fb7bd94b0aa4c77c0268e87889d8a3b476","purpose":"input_assist","output_schema":"error_check_2_result","owner":"ai-team","risk":"form_change","input_sections":[{"key":"user_input","label":"사용자 표현"},{"key":"classification","label":"분류된 변경 의도"},{"key":"field_spec","label":"입력할 항목"},{"key":"operation","label":"변경 방식"},{"key":"resolution","label":"해석된 값"},{"key":"resolution_confidence","label":"해석 신뢰도"}]},
-    {"id":"planner.plan","version":"3.0.0","sha256":"630d563e53aac2ace7bb6fe11d0c850d2046bc2484647b9c2915f63c5f45f8b6","purpose":"planner","output_schema":"planner_model_output","owner":"ai-team","risk":"orchestration","input_sections":[{"key":"message","label":"사용자 요청"},{"key":"step_id","label":"현재 화면"},{"key":"task_types","label":"현재 가능한 작업 종류"},{"key":"route_constraints","label":"작업별 실행 계약"},{"key":"context","label":"현재 유효한 정보"},{"key":"max_tasks","label":"최대 작업 수"}]},
-    {"id":"qa.answer_direct","version":"3.0.0","sha256":"9f1f3bdcd165e6ada985577e2824d0445514c28916fe627233a7712b0b47a04a","purpose":"qa","output_schema":null,"owner":"ai-team","risk":"financial_explanation","input_sections":[{"key":"question","label":"사용자 질문"},{"key":"step_id","label":"현재 화면"},{"key":"customer_info","label":"현재 유효한 사용자 정보"},{"key":"bindings","label":"확인된 선행 결과"},{"key":"retry_hint","label":"보완할 점"}]},
-    {"id":"qa.answer_with_evidence","version":"3.0.0","sha256":"276797c80db5fb18c6397d6ab8779bd0b2ddcec2f49918e41bf6555d47634541","purpose":"qa","output_schema":null,"owner":"ai-team","risk":"financial_explanation","input_sections":[{"key":"question","label":"사용자 질문"},{"key":"step_id","label":"현재 화면"},{"key":"customer_info","label":"현재 유효한 사용자 정보"},{"key":"bindings","label":"확인된 선행 결과"},{"key":"evidence","label":"승인된 참고자료"},{"key":"retry_hint","label":"보완할 점"}]},
-    {"id":"qa.decide_retrieval","version":"3.0.0","sha256":"3df92172e3eba984df8f77d2f0408706c3d289109e174315b76921343b5bbd43","purpose":"qa","output_schema":"retrieval_decision","owner":"ai-team","risk":"financial_explanation","input_sections":[{"key":"current_query","label":"현재 질문"},{"key":"step_id","label":"현재 화면"},{"key":"customer_info","label":"현재 유효한 사용자 정보"},{"key":"bindings","label":"확인된 선행 결과"}]},
-    {"id":"qa.judge","version":"3.0.0","sha256":"6d63a88e87a85918ac837f8600b0e10e716054f542fd3cdb77ccb2644819688c","purpose":"qa","output_schema":"judge_result","owner":"ai-team","risk":"standard","input_sections":[{"key":"question","label":"사용자 질문"},{"key":"answer","label":"작성된 답변"},{"key":"evidence","label":"사용한 근거"},{"key":"bindings","label":"확인된 선행 결과"}]},
-    {"id":"qa.merge","version":"3.0.0","sha256":"b8715bbf7b2264705c509cb1926c750935ba6955368f7089a0d3d9c6fe33fb14","purpose":"qa","output_schema":null,"owner":"ai-team","risk":"financial_explanation","input_sections":[{"key":"question","label":"사용자 질문"},{"key":"partial_answers","label":"검증된 부분 답변"},{"key":"bindings","label":"확인된 선행 결과"}]},
-    {"id":"qa.refine_query","version":"3.0.0","sha256":"0cec84b94e27263a76ab2054af2f449c3ac968bc20a8ba35ec9d8263301fc3c3","purpose":"qa","output_schema":"refine_result","owner":"ai-team","risk":"standard","input_sections":[{"key":"question","label":"원래 질문"},{"key":"current_query","label":"현재 검색어"},{"key":"reason","label":"검색 보완 이유"}]},
-    {"id":"qa.specify","version":"3.0.0","sha256":"203a20a0f806d61dac6589e11209a0dc7520d312d63408309bf6ec38fa1f3f3e","purpose":"qa","output_schema":"specify_result","owner":"ai-team","risk":"standard","input_sections":[{"key":"message","label":"사용자 질문"},{"key":"step_id","label":"현재 화면"},{"key":"bindings","label":"확인된 선행 결과"}]},
-    {"id":"summary.extract","version":"3.0.0","sha256":"53f93812d3d5733c41acb6044a203850bc393524f96e6e31bc057270faf4c193","purpose":"summary","output_schema":"summary_candidate","owner":"ai-team","risk":"conversation_memory","input_sections":[{"key":"source","label":"대화 원문"}]}
+    {
+      "id": "aggregator.compose",
+      "version": "4.0.0",
+      "sha256": "ff1fac41038bc3fa80d54eef0320dd11da5aca6853945412386c32c7a57fa1eb",
+      "purpose": "aggregator",
+      "output_schema": "aggregator_model_output",
+      "owner": "ai-team",
+      "risk": "financial_explanation",
+      "input_sections": [
+        {
+          "key": "screen_context",
+          "label": "현재 화면 안내"
+        },
+        {
+          "key": "answer",
+          "label": "검증된 답변"
+        }
+      ]
+    },
+    {
+      "id": "aggregator.counseling",
+      "version": "4.0.0",
+      "sha256": "440f1f7b9d8248c7cb1462d03c81447a8fade48d4ecdc361e2941c2f53c0a62c",
+      "purpose": "aggregator",
+      "output_schema": "aggregator_model_output",
+      "owner": "ai-team",
+      "risk": "financial_explanation",
+      "input_sections": [
+        {
+          "key": "screen_context",
+          "label": "현재 화면 안내"
+        },
+        {
+          "key": "answer",
+          "label": "검증된 기존 답변"
+        },
+        {
+          "key": "question",
+          "label": "현재 사용자 질문"
+        },
+        {
+          "key": "conversation_context",
+          "label": "이전 대화 문맥"
+        },
+        {
+          "key": "evidence",
+          "label": "상담 참고 근거"
+        }
+      ]
+    },
+    {
+      "id": "chart_interpret.explain",
+      "version": "4.1.0",
+      "sha256": "2c3e3da442b874cc77a1a4f948c12f4c1527c4917add5c3baabaf8d5386e4967",
+      "purpose": "chart_interpret",
+      "output_schema": null,
+      "owner": "ai-team",
+      "risk": "financial_explanation",
+      "input_sections": [
+        {
+          "key": "screen_context",
+          "label": "현재 화면 안내"
+        },
+        {
+          "key": "user_request",
+          "label": "사용자 요청"
+        },
+        {
+          "key": "response_mode",
+          "label": "설명 방식"
+        },
+        {
+          "key": "chart_facts",
+          "label": "Backend가 검증한 차트 보고서 전체"
+        },
+        {
+          "key": "chart_guide",
+          "label": "관련 설명 자료"
+        },
+        {
+          "key": "previous_response",
+          "label": "이전 답변"
+        },
+        {
+          "key": "feedback",
+          "label": "검증 결과"
+        }
+      ]
+    },
+    {
+      "id": "elicit.current_challenge",
+      "version": "4.0.0",
+      "sha256": "4901ae026b7950b689ae01b0ba520251fa608d34f3fd33a9899b3de636ce2bc7",
+      "purpose": "elicit",
+      "output_schema": "mindset_elicitation_model_output",
+      "owner": "ai-team",
+      "risk": "qualitative_collection",
+      "input_sections": [
+        {
+          "key": "screen_context",
+          "label": "현재 화면 안내"
+        },
+        {
+          "key": "current_form",
+          "label": "현재 항목의 최신 폼 요약"
+        },
+        {
+          "key": "conversation_context",
+          "label": "질문 흐름을 위한 이전 대화"
+        },
+        {
+          "key": "user_message",
+          "label": "현재 사용자 답변"
+        },
+        {
+          "key": "last_answer",
+          "label": "이번 답변이 마지막 수집 답변인지"
+        }
+      ]
+    },
+    {
+      "id": "elicit.current_situation",
+      "version": "4.0.0",
+      "sha256": "d84ca26494c5d88b738efea99a816e22fa42d88718cdea6ab520c3f7cca5f789",
+      "purpose": "elicit",
+      "output_schema": "mindset_elicitation_model_output",
+      "owner": "ai-team",
+      "risk": "qualitative_collection",
+      "input_sections": [
+        {
+          "key": "screen_context",
+          "label": "현재 화면 안내"
+        },
+        {
+          "key": "current_form",
+          "label": "현재 항목의 최신 폼 요약"
+        },
+        {
+          "key": "conversation_context",
+          "label": "질문 흐름을 위한 이전 대화"
+        },
+        {
+          "key": "user_message",
+          "label": "현재 사용자 답변"
+        },
+        {
+          "key": "last_answer",
+          "label": "이번 답변이 마지막 수집 답변인지"
+        }
+      ]
+    },
+    {
+      "id": "elicit.future_goals",
+      "version": "4.0.0",
+      "sha256": "ff14ecfeb07acd9ab5fa6df1b393a528d3fc3eb7b5ab5db47c8c3bb8fc832aad",
+      "purpose": "elicit",
+      "output_schema": "mindset_elicitation_model_output",
+      "owner": "ai-team",
+      "risk": "qualitative_collection",
+      "input_sections": [
+        {
+          "key": "screen_context",
+          "label": "현재 화면 안내"
+        },
+        {
+          "key": "current_form",
+          "label": "현재 항목의 최신 폼 요약"
+        },
+        {
+          "key": "conversation_context",
+          "label": "질문 흐름을 위한 이전 대화"
+        },
+        {
+          "key": "user_message",
+          "label": "현재 사용자 답변"
+        },
+        {
+          "key": "last_answer",
+          "label": "이번 답변이 마지막 수집 답변인지"
+        }
+      ]
+    },
+    {
+      "id": "elicit.invest_philosophy",
+      "version": "4.0.0",
+      "sha256": "9653a4895985ea1ee54946ad983dcd7aba9e4728fa5af9d740a17138d5355238",
+      "purpose": "elicit",
+      "output_schema": "mindset_elicitation_model_output",
+      "owner": "ai-team",
+      "risk": "qualitative_collection",
+      "input_sections": [
+        {
+          "key": "screen_context",
+          "label": "현재 화면 안내"
+        },
+        {
+          "key": "current_form",
+          "label": "현재 항목의 최신 폼 요약"
+        },
+        {
+          "key": "conversation_context",
+          "label": "질문 흐름을 위한 이전 대화"
+        },
+        {
+          "key": "user_message",
+          "label": "현재 사용자 답변"
+        },
+        {
+          "key": "last_answer",
+          "label": "이번 답변이 마지막 수집 답변인지"
+        }
+      ]
+    },
+    {
+      "id": "elicit.past_experience",
+      "version": "4.0.0",
+      "sha256": "9dd5408788ac6492130710ae414a0722fd394821a050c3d2100e7fa13d3543be",
+      "purpose": "elicit",
+      "output_schema": "mindset_elicitation_model_output",
+      "owner": "ai-team",
+      "risk": "qualitative_collection",
+      "input_sections": [
+        {
+          "key": "screen_context",
+          "label": "현재 화면 안내"
+        },
+        {
+          "key": "current_form",
+          "label": "현재 항목의 최신 폼 요약"
+        },
+        {
+          "key": "conversation_context",
+          "label": "질문 흐름을 위한 이전 대화"
+        },
+        {
+          "key": "user_message",
+          "label": "현재 사용자 답변"
+        },
+        {
+          "key": "last_answer",
+          "label": "이번 답변이 마지막 수집 답변인지"
+        }
+      ]
+    },
+    {
+      "id": "elicit.respond",
+      "version": "4.0.0",
+      "sha256": "5369a770494926a77c71e2cc70ce05417c693aa8799d56c39da491fc1f60520d",
+      "purpose": "elicit",
+      "output_schema": null,
+      "owner": "ai-team",
+      "risk": "standard",
+      "input_sections": [
+        {
+          "key": "screen_context",
+          "label": "현재 화면 안내"
+        },
+        {
+          "key": "conversation_context",
+          "label": "이전 대화 문맥"
+        },
+        {
+          "key": "user_message",
+          "label": "현재 사용자 메시지"
+        }
+      ]
+    },
+    {
+      "id": "elicit.values",
+      "version": "4.0.0",
+      "sha256": "3659c832e9183739d749ff15814103c7081ea78c84ac018f9f5b62a4e1201738",
+      "purpose": "elicit",
+      "output_schema": "mindset_elicitation_model_output",
+      "owner": "ai-team",
+      "risk": "qualitative_collection",
+      "input_sections": [
+        {
+          "key": "screen_context",
+          "label": "현재 화면 안내"
+        },
+        {
+          "key": "current_form",
+          "label": "현재 항목의 최신 폼 요약"
+        },
+        {
+          "key": "conversation_context",
+          "label": "질문 흐름을 위한 이전 대화"
+        },
+        {
+          "key": "user_message",
+          "label": "현재 사용자 답변"
+        },
+        {
+          "key": "last_answer",
+          "label": "이번 답변이 마지막 수집 답변인지"
+        }
+      ]
+    },
+    {
+      "id": "error_review.analyze",
+      "version": "4.0.0",
+      "sha256": "66bf12c6e26f0260f6e6581462e82918710e4b9e346f238b54ab028ac3244b83",
+      "purpose": "error_review",
+      "output_schema": "review_result",
+      "owner": "ai-team",
+      "risk": "financial_review",
+      "input_sections": [
+        {
+          "key": "screen_context",
+          "label": "현재 화면 안내"
+        },
+        {
+          "key": "fields",
+          "label": "검토할 입력 항목"
+        },
+        {
+          "key": "review_rules",
+          "label": "검토 기준"
+        }
+      ]
+    },
+    {
+      "id": "input_assist.extract",
+      "version": "4.0.0",
+      "sha256": "2164b82dbc778b2ffeb26f0682d2d3b31240dcb4c52fca3278b1c5c603f5ed85",
+      "purpose": "input_assist",
+      "output_schema": "extract_result",
+      "owner": "ai-team",
+      "risk": "form_change",
+      "input_sections": [
+        {
+          "key": "screen_context",
+          "label": "현재 화면 안내"
+        },
+        {
+          "key": "message",
+          "label": "입력 요청"
+        },
+        {
+          "key": "fields",
+          "label": "입력 항목"
+        },
+        {
+          "key": "current_values",
+          "label": "현재 고정 항목 값"
+        },
+        {
+          "key": "items",
+          "label": "현재 반복 항목"
+        },
+        {
+          "key": "reference",
+          "label": "검증된 조회값"
+        }
+      ]
+    },
+    {
+      "id": "input_assist.respond",
+      "version": "4.0.0",
+      "sha256": "f2269589fd860a2fc72c14a9c78e2742439894c3aac7d05df21fcf0d80903a59",
+      "purpose": "input_assist",
+      "output_schema": null,
+      "owner": "ai-team",
+      "risk": "form_change",
+      "input_sections": [
+        {
+          "key": "screen_context",
+          "label": "현재 화면 안내"
+        },
+        {
+          "key": "message",
+          "label": "입력 요청"
+        },
+        {
+          "key": "changes",
+          "label": "검증된 변경안"
+        },
+        {
+          "key": "questions",
+          "label": "확인이 필요한 내용"
+        }
+      ]
+    },
+    {
+      "id": "input_assist.review",
+      "version": "4.0.0",
+      "sha256": "3037861e47e7226c8e1f474fe1dd47f9aad2ddcda12b710f281270c2b93d910c",
+      "purpose": "input_assist",
+      "output_schema": "review_result",
+      "owner": "ai-team",
+      "risk": "form_change",
+      "input_sections": [
+        {
+          "key": "screen_context",
+          "label": "현재 화면 안내"
+        },
+        {
+          "key": "message",
+          "label": "입력 요청"
+        },
+        {
+          "key": "changes",
+          "label": "의미 확인이 필요한 변경안"
+        },
+        {
+          "key": "reference",
+          "label": "검증된 조회값"
+        }
+      ]
+    },
+    {
+      "id": "planner.plan",
+      "version": "5.0.1",
+      "sha256": "22cea19d06cbc8ceb2a50951d4d5bd2706bb806f7409e6bd14c06e27f2b4f0fa",
+      "purpose": "planner",
+      "output_schema": "planner_model_output",
+      "owner": "ai-team",
+      "risk": "orchestration",
+      "input_sections": [
+        {
+          "key": "screen_context",
+          "label": "현재 화면 안내"
+        },
+        {
+          "key": "message",
+          "label": "사용자 요청"
+        },
+        {
+          "key": "step_id",
+          "label": "현재 화면"
+        },
+        {
+          "key": "tasks",
+          "label": "가능한 작업"
+        },
+        {
+          "key": "context",
+          "label": "관련 대화"
+        },
+        {
+          "key": "feedback",
+          "label": "다시 확인할 점"
+        }
+      ]
+    },
+    {
+      "id": "qa.answer",
+      "version": "4.1.0",
+      "sha256": "21d2225f53616efd003f293e02464b4cee92ae9b005b0c919a7236ba3030c290",
+      "purpose": "qa",
+      "output_schema": null,
+      "owner": "ai-team",
+      "risk": "financial_explanation",
+      "input_sections": [
+        {
+          "key": "screen_context",
+          "label": "현재 화면 안내"
+        },
+        {
+          "key": "question",
+          "label": "사용자 질문"
+        },
+        {
+          "key": "user_message",
+          "label": "사용자 원문"
+        },
+        {
+          "key": "conversation",
+          "label": "최근 대화와 관련 기억"
+        },
+        {
+          "key": "report",
+          "label": "현재 보고서의 확인된 내용"
+        },
+        {
+          "key": "customer_info",
+          "label": "관련 사용자 정보"
+        },
+        {
+          "key": "bindings",
+          "label": "확인된 결과"
+        },
+        {
+          "key": "evidence",
+          "label": "질문별 참고자료"
+        },
+        {
+          "key": "feedback",
+          "label": "보완할 점"
+        }
+      ]
+    },
+    {
+      "id": "qa.judge",
+      "version": "4.1.0",
+      "sha256": "2258d72f7febe43d23efbe4daaed667bbdbf6025afb0bcf946614c8d1e6371e8",
+      "purpose": "qa",
+      "output_schema": "qa_judge_result",
+      "owner": "ai-team",
+      "risk": "standard",
+      "input_sections": [
+        {
+          "key": "screen_context",
+          "label": "현재 화면 안내"
+        },
+        {
+          "key": "question",
+          "label": "사용자 질문"
+        },
+        {
+          "key": "user_message",
+          "label": "사용자 원문"
+        },
+        {
+          "key": "conversation",
+          "label": "최근 대화와 관련 기억"
+        },
+        {
+          "key": "report",
+          "label": "현재 보고서의 확인된 내용"
+        },
+        {
+          "key": "customer_info",
+          "label": "관련 사용자 정보"
+        },
+        {
+          "key": "bindings",
+          "label": "확인된 결과"
+        },
+        {
+          "key": "evidence",
+          "label": "질문별 참고자료"
+        },
+        {
+          "key": "answer",
+          "label": "작성된 답변"
+        }
+      ]
+    },
+    {
+      "id": "qa.plan",
+      "version": "5.0.0",
+      "sha256": "a5e5a767f43ef91804980e943c1496484769d0833f8982bec4eddba41bb109e5",
+      "purpose": "qa",
+      "output_schema": "qa_plan_result",
+      "owner": "ai-team",
+      "risk": "standard",
+      "input_sections": [
+        {
+          "key": "screen_context",
+          "label": "현재 화면 안내"
+        },
+        {
+          "key": "question",
+          "label": "사용자 질문"
+        },
+        {
+          "key": "user_message",
+          "label": "사용자 원문"
+        },
+        {
+          "key": "conversation",
+          "label": "최근 대화와 관련 기억"
+        },
+        {
+          "key": "report",
+          "label": "현재 보고서의 확인된 내용"
+        },
+        {
+          "key": "step_id",
+          "label": "현재 화면"
+        },
+        {
+          "key": "feedback",
+          "label": "보완할 점"
+        },
+        {
+          "key": "reference_options",
+          "label": "사용 가능한 기준 조회 도구"
+        }
+      ]
+    },
+    {
+      "id": "summary.extract",
+      "version": "4.0.0",
+      "sha256": "c86339b105c552e6bf672b94b960828845bd46ae0fe142bb7ed1b386299dd24b",
+      "purpose": "summary",
+      "output_schema": "summary_candidate",
+      "owner": "ai-team",
+      "risk": "conversation_memory",
+      "input_sections": [
+        {
+          "key": "screen_context",
+          "label": "현재 화면 안내"
+        },
+        {
+          "key": "source",
+          "label": "대화 원문"
+        }
+      ]
+    }
   ]
 }

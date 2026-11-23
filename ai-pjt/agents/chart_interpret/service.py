@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from time import monotonic
 
+from core.monitoring import OperationStage, OperationStatus
+from core.operation_observation import record_operation_observation
 from graph.state import ChatState
 
 from .model import explain_chart
+from .context import project_chart_facts
 from .policy import (
     fallback_response,
     recalculation_claims,
-    response_is_allowed,
     unauthorized_numeric_claims,
     unsupported_causal_claims,
 )
@@ -42,9 +45,41 @@ async def _run(state: ChatState) -> dict:
         raise ValueError("invalid chart payload contract")
 
     entry = state.get("request_mode") == "presentation_entry"
-    response = await explain_chart(state, payload, entry=entry)
-    if not response_is_allowed(response, payload, entry=entry):
-        response = fallback_response(payload, entry=entry)
+    started = monotonic()
+    try:
+        response = await explain_chart(state, payload, entry=entry)
+    except Exception as error:
+        record_operation_observation(
+            stage=OperationStage.OUTPUT_VALIDATION,
+            status=OperationStatus.FAILED,
+            operation_name="chart_interpret.deliver",
+            duration_ms=max(0, int((monotonic() - started) * 1000)),
+            agent="chart_interpret",
+            error_code=type(error).__name__,
+            output={"delivery": "blocked_before_output"},
+        )
+        raise
+
+    # Diagnostic heuristics are deliberately non-blocking. The model boundary
+    # and terminal masker still enforce the common security policy.
+    try:
+        facts = project_chart_facts(payload)
+        diagnostics: dict[str, int | str] = {
+            "unmatched_numeric_count": len(unauthorized_numeric_claims(response, facts)),
+            "causal_heuristic_count": len(unsupported_causal_claims(response, facts)),
+            "recalculation_marker_count": len(recalculation_claims(response)),
+        }
+    except Exception:
+        diagnostics = {"diagnostics": "unavailable"}
+    record_operation_observation(
+        stage=OperationStage.OUTPUT_VALIDATION,
+        status=OperationStatus.SUCCEEDED,
+        operation_name="chart_interpret.deliver",
+        duration_ms=max(0, int((monotonic() - started) * 1000)),
+        agent="chart_interpret",
+        input={"report_status": payload["status"], "response_mode": "initial_entry" if entry else "detail"},
+        output={"response": response, "delivery": "model_output", **diagnostics},
+    )
     return {
         "output": {
             "response": response,

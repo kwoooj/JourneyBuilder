@@ -97,7 +97,6 @@ def _completed_result(task_type: str, task_id: str) -> dict:
             "type": "form_change",
             "target": "draft_form",
             "user_requested": False,
-            "confidence": 0.9,
             "changes": [{
                 "section": "basic_info",
                 "path": "monthly_income",
@@ -163,6 +162,11 @@ class TaskStructureLeakageTests(IsolatedAsyncioTestCase):
         model = RecordingAsyncModel()
 
         async def agent_executor(payload: dict) -> dict:
+            # Runtime handles stay outside model/checkpoint payloads, as in the production adapter.
+            payload = {
+                key: value for key, value in payload.items()
+                if key not in {"tool_call_budget", "tool_audit_sink"}
+            }
             task_type = str(payload["task"]["type"])
             purpose = TASK_MODEL_PURPOSE.get(task_type)
             if purpose is not None:
@@ -229,6 +233,7 @@ class TaskStructureLeakageTests(IsolatedAsyncioTestCase):
             for payload in downstream.payloads
             if payload.get("event_family") == "operation"
             and payload.get("stage") == "model"
+            and payload.get("status") != "started"
         ]
         self.assertEqual(len(model_events), len(TASK_MODEL_PURPOSE))
         for event in model_events:

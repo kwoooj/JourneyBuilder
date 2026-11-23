@@ -4,9 +4,15 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from django.test import SimpleTestCase, override_settings
+from django.utils import timezone
 from rest_framework.test import APIRequestFactory, force_authenticate
 
-from .v2_sse import proxy_v2_ai_stream, stream_v2_ai_response
+from .sse import SSEProtocolError
+from .v2_sse import (
+    _validate_transient_event,
+    proxy_v2_ai_stream,
+    stream_v2_ai_response,
+)
 from .v2_views import V2MessageStreamView
 from .ai_tokenization import ReferenceTokenVault
 
@@ -102,9 +108,139 @@ class V2AIStreamClientTests(SimpleTestCase):
         headers = client.stream.call_args.kwargs['headers']
         self.assertEqual(headers['Authorization'], 'Bearer service-token')
         self.assertEqual(headers['Accept'], 'text/event-stream')
+        self.assertNotIn('X-AI-Progress-Events', headers)
+
+        response.aiter_lines.return_value = async_items(['event: done', 'data: {}', ''])
+        asyncio.run(collect_async(stream_v2_ai_response(
+            ai_payload(),
+            progress_events=True,
+        )))
+        self.assertEqual(
+            client.stream.call_args.kwargs['headers']['X-AI-Progress-Events'],
+            'v1',
+        )
 
 
 class V2SSEProxyTests(SimpleTestCase):
+    def test_transient_event_validator_rejects_sequence_phase_and_content(self):
+        valid_identity = {
+            'contract_version': '2.0',
+            'request_id': 'ai_req_v2_stream',
+            'session_id': 12,
+            'thread_id': 'user-3-session-12',
+        }
+        invalid_events = (
+            ('heartbeat', {**valid_identity, 'event_seq': 0}),
+            ('heartbeat', {**valid_identity, 'event_seq': 1, 'content': '금지'}),
+            ('progress', {
+                **valid_identity,
+                'event_seq': 1,
+                'phase': 'internal_agent',
+                'status': 'active',
+            }),
+            ('progress', {
+                **valid_identity,
+                'event_seq': 1,
+                'phase': 'planning',
+                'status': 'active',
+                'percent': 10,
+            }),
+        )
+        for event_name, data in invalid_events:
+            with self.subTest(event_name=event_name, data=data):
+                with self.assertRaises(SSEProtocolError):
+                    _validate_transient_event(event_name, data, 0)
+
+    @patch('consulting.v2_sse.finalize_terminal_result')
+    @patch('consulting.v2_sse.stream_v2_ai_response')
+    def test_opt_in_progress_and_heartbeat_are_safely_projected(
+        self,
+        upstream,
+        finalize,
+    ):
+        upstream.return_value = async_items([
+            'event: start',
+            'data: {"contract_version":"2.0","request_id":"ai_req_v2_stream","session_id":12,"thread_id":"user-3-session-12"}',
+            '',
+            'event: progress',
+            'data: {"contract_version":"2.0","request_id":"ai_req_v2_stream","session_id":12,"thread_id":"user-3-session-12","event_seq":1,"phase":"planning","status":"active"}',
+            '',
+            'event: heartbeat',
+            'data: {"contract_version":"2.0","request_id":"ai_req_v2_stream","session_id":12,"thread_id":"user-3-session-12","event_seq":2}',
+            '',
+            'event: done',
+            'data: {"contract_version":"2.0","request_id":"ai_req_v2_stream","session_id":12,"thread_id":"user-3-session-12","status":"completed","completed_at":"2026-09-08T00:00:01Z","output":{"response":"안녕","step_id":"general","action":null}}',
+            '',
+        ])
+        message = SimpleNamespace(
+            id=99,
+            role='assistant',
+            content='안녕',
+            extracted_data={'action': None},
+        )
+        finalize.return_value = SimpleNamespace(
+            state={
+                **processing_state(),
+                'status': 'completed',
+                'assistant_message_id': 99,
+            },
+            message=message,
+            replay=False,
+        )
+
+        frames = [parse_frame(frame) for frame in asyncio.run(collect_async(
+            proxy_v2_ai_stream(
+                SimpleNamespace(id=12),
+                ai_payload(),
+                processing_state(),
+                MagicMock(),
+                token_vault=token_vault(),
+                progress_events=True,
+            )
+        ))]
+
+        self.assertEqual(
+            [event for event, _ in frames],
+            ['start', 'progress', 'heartbeat', 'done'],
+        )
+        self.assertEqual(frames[1][1], {
+            'contract_version': '2.0',
+            'request_id': 'ai_req_v2_stream',
+            'event_seq': 1,
+            'phase': 'planning',
+            'status': 'active',
+        })
+        self.assertNotIn('percent', json.dumps(frames))
+        self.assertTrue(upstream.call_args.kwargs['progress_events'])
+
+    @patch('consulting.v2_sse.finalize_terminal_result')
+    @patch('consulting.v2_sse.stream_v2_ai_response')
+    def test_transient_events_require_negotiation(self, upstream, finalize):
+        upstream.return_value = async_items([
+            'event: progress',
+            'data: {"contract_version":"2.0","request_id":"ai_req_v2_stream","event_seq":1,"phase":"planning","status":"active"}',
+            '',
+        ])
+        finalize.return_value = SimpleNamespace(
+            state={**processing_state(), 'status': 'failed'},
+            message=None,
+            replay=False,
+        )
+        store = MagicMock()
+
+        frames = [parse_frame(frame) for frame in asyncio.run(collect_async(
+            proxy_v2_ai_stream(
+                SimpleNamespace(id=12),
+                ai_payload(),
+                processing_state(),
+                store,
+                token_vault=token_vault(),
+            )
+        ))]
+
+        self.assertEqual([event for event, _ in frames], ['start', 'error'])
+        store.save_terminal.assert_called_once()
+
     @patch('consulting.v2_sse.finalize_terminal_result')
     @patch('consulting.v2_sse.stream_v2_ai_response')
     def test_disconnect_preserves_request_for_exact_retry(self, upstream, finalize):
@@ -263,10 +399,11 @@ class V2SSEProxyTests(SimpleTestCase):
         debt_token = tokenized['total_debt']
         upstream.return_value = async_items([
             'event: done',
-            f'data: {json.dumps({"contract_version": "2.0", "request_id": "ai_req_v2_stream", "session_id": 12, "thread_id": "user-3-session-12", "status": "completed", "completed_at": "2026-09-08T00:00:01Z", "output": {"response": response, "step_id": "basic-info", "action": {"type": "form_change", "target": "draft_form", "user_requested": True, "confidence": 1.0, "changes": [{"section": "liabilities", "path": "balance", "operation": "set", "value": debt_token, "reason": "사용자 요청"}]}}}, ensure_ascii=False)}',
+            f'data: {json.dumps({"contract_version": "2.0", "request_id": "ai_req_v2_stream", "session_id": 12, "thread_id": "user-3-session-12", "status": "completed", "completed_at": "2026-09-08T00:00:01Z", "output": {"response": response, "step_id": "liabilities", "action": {"type": "form_change", "target": "draft_form", "user_requested": True, "changes": [{"section": "liabilities", "path": "balance", "operation": "set", "value": debt_token, "reason": "사용자 요청"}]}}}, ensure_ascii=False)}',
             '',
         ])
         restored_response = '네, 이름은 홍길동이고 희망 월소득은 350만원입니다.'
+        state = {**processing_state(), 'step_id': 'liabilities'}
         message = SimpleNamespace(
             id=99,
             role='assistant',
@@ -284,7 +421,7 @@ class V2SSEProxyTests(SimpleTestCase):
             proxy_v2_ai_stream(
                 SimpleNamespace(id=12),
                 ai_payload(),
-                processing_state(),
+                state,
                 store,
                 token_vault=vault,
             )
@@ -337,13 +474,17 @@ class V2MessageStreamViewTests(SimpleTestCase):
     def setUp(self):
         self.factory = APIRequestFactory()
 
-    def request(self, body=None):
+    def request(self, body=None, *, progress_events_version=None):
+        extra = {}
+        if progress_events_version is not None:
+            extra['HTTP_X_AI_PROGRESS_EVENTS'] = progress_events_version
         request = self.factory.post(
             '/api/consulting/v2/consultations/12/messages/stream/',
             body or browser_body(),
             format='json',
             HTTP_ACCEPT='text/event-stream',
             HTTP_IDEMPOTENCY_KEY='idem-test',
+            **extra,
         )
         force_authenticate(request, user=SimpleNamespace(id=3, is_authenticated=True))
         return request
@@ -374,7 +515,7 @@ class V2MessageStreamViewTests(SimpleTestCase):
         session = SimpleNamespace(id=12, status='completed')
         get_session.return_value = session
         session_objects.select_for_update.return_value.filter.return_value.first.return_value = session
-        execution_objects.filter.return_value.exists.return_value = False
+        execution_objects.select_for_update.return_value.filter.return_value.first.return_value = None
         create_user_message.return_value = SimpleNamespace(id=41, content='최초 안내')
         store_class.return_value.get_idempotency.return_value = None
         proxy_stream.return_value = async_items([
@@ -387,7 +528,10 @@ class V2MessageStreamViewTests(SimpleTestCase):
             'request_mode': 'presentation_entry',
         }
 
-        response = V2MessageStreamView.as_view()(self.request(body), session_id=12)
+        response = V2MessageStreamView.as_view()(
+            self.request(body, progress_events_version='v1'),
+            session_id=12,
+        )
         b''.join(asyncio.run(collect_async(response.streaming_content)))
 
         self.assertEqual(response.status_code, 200)
@@ -396,6 +540,7 @@ class V2MessageStreamViewTests(SimpleTestCase):
             create_user_message.call_args.kwargs['extracted_data'],
             {'system_event': 'presentation_entry', 'step_id': 'lifetime-cashflow'},
         )
+        self.assertTrue(proxy_stream.call_args.kwargs['progress_events'])
 
     @patch('consulting.v2_views.get_owned_session')
     def test_completed_session_rejects_non_presentation_step(self, get_session):
@@ -405,6 +550,18 @@ class V2MessageStreamViewTests(SimpleTestCase):
 
         self.assertEqual(response.status_code, 409)
         self.assertEqual(response.data['error']['code'], 'SESSION_CLOSED')
+
+    @patch('consulting.v2_views.get_owned_session')
+    def test_unknown_progress_capability_is_rejected(self, get_session):
+        get_session.return_value = SimpleNamespace(id=12, status='in_progress')
+
+        response = V2MessageStreamView.as_view()(
+            self.request(progress_events_version='v2'),
+            session_id=12,
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data['error']['code'], 'REQUEST_INVALID')
 
     @patch('consulting.v2_views.proxy_v2_ai_stream')
     @patch('consulting.v2_views.make_processing_state', return_value=processing_state())
@@ -432,12 +589,20 @@ class V2MessageStreamViewTests(SimpleTestCase):
         session = SimpleNamespace(id=12, status='in_progress')
         get_session.return_value = session
         session_objects.select_for_update.return_value.filter.return_value.first.return_value = session
-        execution_objects.filter.return_value.exists.return_value = False
+        stale_execution = SimpleNamespace(status='processing')
+        execution_objects.select_for_update.return_value.filter.return_value.first.return_value = (
+            stale_execution
+        )
         create_user_message.return_value = SimpleNamespace(id=41, content='은퇴 준비를 알려줘')
         store = store_class.return_value
         store.get_idempotency.return_value = None
+        _new_request_id.return_value = 'ai_req_aaaaaaaa01012345678bbbbbbbbbbbbb'
+        _make_state.return_value = {
+            **processing_state(), 'request_id': _new_request_id.return_value,
+        }
         _build_payload.return_value = {
             **ai_payload(),
+            'request_id': _new_request_id.return_value,
             'message': '이메일은 gildong@example.com이고 월소득은 350만원입니다.',
             'customer_info': {
                 'saved_data': {'email': 'gildong@example.com'},
@@ -448,7 +613,14 @@ class V2MessageStreamViewTests(SimpleTestCase):
             'event: start\ndata: {"contract_version":"2.0","request_id":"ai_req_v2_stream"}\n\n'
         ])
 
-        response = V2MessageStreamView.as_view()(self.request(), session_id=12)
+        with patch(
+            'consulting.v2_views.expire_stale_execution',
+            return_value=(True, None),
+        ) as expire_stale:
+            response = V2MessageStreamView.as_view()(
+                self.request(progress_events_version='v1'),
+                session_id=12,
+            )
         body = b''.join(asyncio.run(collect_async(response.streaming_content))).decode()
 
         self.assertEqual(response.status_code, 200)
@@ -456,14 +628,16 @@ class V2MessageStreamViewTests(SimpleTestCase):
         self.assertEqual(response['X-Accel-Buffering'], 'no')
         self.assertIn('event: start', body)
         create_user_message.assert_called_once()
-        store.save_active.assert_called_once_with(processing_state())
+        store.save_active.assert_called_once_with(_make_state.return_value)
         store.save_token_vault.assert_called_once()
         store.save_idempotency.assert_called_once()
         self.assertIs(
             proxy_stream.call_args.kwargs['token_vault'],
             store.save_token_vault.call_args.args[0],
         )
+        self.assertFalse(proxy_stream.call_args.kwargs['progress_events'])
         upstream_payload = proxy_stream.call_args.args[1]
+        self.assertEqual(upstream_payload['request_id'], _new_request_id.return_value)
         rendered = json.dumps(upstream_payload, ensure_ascii=False)
         self.assertNotIn('gildong@example.com', rendered)
         self.assertNotIn('350만원', rendered)
@@ -483,6 +657,18 @@ class V2MessageStreamViewTests(SimpleTestCase):
             execution_objects.create.call_args.kwargs['payload_digest'],
             upstream_payload['payload_digest'],
         )
+
+    @patch('consulting.v2_views.get_owned_session')
+    def test_progress_capability_rejects_unknown_version(self, get_session):
+        get_session.return_value = SimpleNamespace(id=12, status='in_progress')
+
+        response = V2MessageStreamView.as_view()(
+            self.request(progress_events_version='v2'),
+            session_id=12,
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data['error']['code'], 'REQUEST_INVALID')
 
     @patch('consulting.v2_views.proxy_v2_ai_stream')
     @patch('consulting.v2_views.make_processing_state', return_value=processing_state())
@@ -510,7 +696,7 @@ class V2MessageStreamViewTests(SimpleTestCase):
         session = SimpleNamespace(id=12, status='in_progress')
         get_session.return_value = session
         session_objects.select_for_update.return_value.filter.return_value.first.return_value = session
-        execution_objects.filter.return_value.exists.return_value = False
+        execution_objects.select_for_update.return_value.filter.return_value.first.return_value = None
         create_user_message.return_value = SimpleNamespace(id=41, content='현재 입력값을 검토해 주세요.')
         store_class.return_value.get_idempotency.return_value = None
         proxy_stream.return_value = async_items([
@@ -552,7 +738,21 @@ class V2MessageStreamViewTests(SimpleTestCase):
         }
         store.get_request.return_value = processing_state()
 
-        response = V2MessageStreamView.as_view()(self.request(), session_id=12)
+        execution = SimpleNamespace(
+            status='processing',
+            expires_at=None,
+            created_at=timezone.now(),
+        )
+        with (
+            patch('consulting.v2_views.transaction.atomic'),
+            patch('consulting.v2_views.ConsultingSession.objects') as sessions,
+            patch('consulting.v2_views.AIRequestExecution.objects') as executions,
+        ):
+            sessions.select_for_update.return_value.filter.return_value.first.return_value = (
+                get_session.return_value
+            )
+            executions.select_for_update.return_value.filter.return_value.first.return_value = execution
+            response = V2MessageStreamView.as_view()(self.request(), session_id=12)
 
         self.assertEqual(response.status_code, 409)
         self.assertEqual(response.data['error']['code'], 'AI_STREAM_IN_PROGRESS')
@@ -587,14 +787,22 @@ class V2MessageStreamViewTests(SimpleTestCase):
         }
         store.get_request.return_value = state
         store.get_token_vault.return_value = vault
-        execution_objects.filter.return_value.first.return_value = SimpleNamespace(
+        execution_objects.select_for_update.return_value.filter.return_value.first.return_value = SimpleNamespace(
             request_payload=stored_payload,
+            status='processing',
+            expires_at=None,
+            created_at=timezone.now(),
         )
         proxy_stream.return_value = async_items([
             'event: start\ndata: {"request_id":"ai_req_v2_stream"}\n\n'
         ])
 
-        response = V2MessageStreamView.as_view()(self.request(), session_id=12)
+        with (
+            patch('consulting.v2_views.transaction.atomic'),
+            patch('consulting.v2_views.ConsultingSession.objects') as sessions,
+        ):
+            sessions.select_for_update.return_value.filter.return_value.first.return_value = session
+            response = V2MessageStreamView.as_view()(self.request(), session_id=12)
         b''.join(asyncio.run(collect_async(response.streaming_content)))
 
         self.assertEqual(response.status_code, 200)
@@ -620,7 +828,13 @@ class V2MessageStreamViewTests(SimpleTestCase):
         get_session.return_value = session
         store_class.return_value.get_idempotency.return_value = None
         session_objects.select_for_update.return_value.filter.return_value.first.return_value = session
-        execution_objects.filter.return_value.exists.return_value = True
+        execution_objects.select_for_update.return_value.filter.return_value.first.return_value = (
+            SimpleNamespace(
+                status='processing',
+                expires_at=None,
+                created_at=timezone.now(),
+            )
+        )
 
         response = V2MessageStreamView.as_view()(self.request(), session_id=12)
 

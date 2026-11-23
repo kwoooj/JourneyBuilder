@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
+from core.model_contracts import ModelOutputBlockedError
+from core.runtime_instrumentation import RuntimeStage
 from graph.aggregation import (
     aggregate_task_results,
     compose_aggregate_response,
@@ -99,7 +101,6 @@ def form_result(task_id: str, value: int = 2_500_000) -> dict:
             "type": "form_change",
             "target": "draft_form",
             "user_requested": True,
-            "confidence": 1.0,
             "changes": [{
                 "section": "basic_info",
                 "path": "monthly_income",
@@ -113,6 +114,35 @@ def form_result(task_id: str, value: int = 2_500_000) -> dict:
 
 
 class SequentialExecutionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_single_chart_answer_bypasses_composer_without_text_changes(self) -> None:
+        response = "  현재 은퇴 준비액이 부족합니다.\n\n소비 조정부터 검토하세요.  "
+        task = consumer_task("task-1", "interpret_chart", "chart_interpret")
+        task["depends_on"] = []
+        task["bindings"] = {}
+
+        async def chart(_: dict) -> dict:
+            return {
+                "task_id": "task-1",
+                "status": "completed",
+                "response": response,
+                "artifact": {"type": "text_response", "text": response},
+            }
+
+        composer = AsyncMock(return_value={"response": "재작성됨", "step_id": "lifetime-cashflow", "action": None})
+        report = await execute_route_plan(
+            plan={"tasks": [task], "request_mode": "presentation_entry"},
+            request_id="request-test",
+            step_id="lifetime-cashflow",
+            customer_info={},
+            agent_executors={"chart_interpret": chart},
+            tool_executors={},
+            instrumentation=bound_fake_instrumentation()[0],
+            response_composer=composer,
+        )
+
+        composer.assert_not_awaited()
+        self.assertEqual(report.output["response"], response)
+
     async def test_validated_artifact_is_bound_to_two_consumers(self) -> None:
         calls: list[tuple[str, dict]] = []
 
@@ -122,6 +152,7 @@ class SequentialExecutionTests(unittest.IsolatedAsyncioTestCase):
 
         async def qa(payload: dict) -> dict:
             calls.append(("qa", payload))
+            self.assertEqual(payload["user_message"], "그 값이 뭔가요?")
             self.assertEqual(payload["task_input"]["bindings"], {
                 "value": 2_500_000,
                 "unit": "KRW",
@@ -154,6 +185,7 @@ class SequentialExecutionTests(unittest.IsolatedAsyncioTestCase):
             agent_executors={"qa": qa, "input_assist": input_assist},
             tool_executors={"lookup_reference_value": lookup},
             instrumentation=bound_fake_instrumentation()[0],
+            question="그 값이 뭔가요?",
         )
 
         self.assertEqual([name for name, _ in calls], ["lookup", "qa", "input_assist"])
@@ -331,7 +363,7 @@ class SequentialExecutionTests(unittest.IsolatedAsyncioTestCase):
         task["depends_on"] = []
         task["bindings"] = {}
         report = await execute_route_plan(
-            plan={"tasks": [task]},
+            plan={"tasks": [task], "request_mode": "presentation_entry"},
             request_id="request-test",
             step_id="basic-info",
             customer_info={"sensitive": "must-not-leave-executor"},
@@ -342,6 +374,7 @@ class SequentialExecutionTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("안전성 검증", report.output["response"])
         self.assertIn("다시 시도", report.output["response"])
+        self.assertEqual(report.output["presentation_entry_status"], "failed")
 
     async def test_partial_success_keeps_verified_result_without_failure_responder(self) -> None:
         async def failing(_: dict) -> dict:
@@ -374,6 +407,36 @@ class SequentialExecutionTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertIn("검증된 독립 결과", report.output["response"])
+
+    async def test_model_output_policy_block_is_propagated_to_transport(self) -> None:
+        async def blocked(_: dict) -> dict:
+            raise ModelOutputBlockedError(
+                "model output contained a direct identifier or secret"
+            )
+
+        task = consumer_task("task-1", "answer_question", "input_assist")
+        task["depends_on"] = []
+        task["bindings"] = {}
+        instrumentation, sink = bound_fake_instrumentation()
+
+        with self.assertRaises(ModelOutputBlockedError):
+            await execute_route_plan(
+                plan={"tasks": [task]},
+                request_id="request-test",
+                step_id="basic-info",
+                customer_info={},
+                agent_executors={"input_assist": blocked},
+                tool_executors={},
+                instrumentation=instrumentation,
+            )
+
+        task_failures = [
+            event
+            for event in sink.runtime_events
+            if event.stage is RuntimeStage.TASK_EXECUTION
+            and event.reason_code == "policy_blocked"
+        ]
+        self.assertEqual(len(task_failures), 1)
 
 
 class AggregationTests(unittest.TestCase):
@@ -456,7 +519,6 @@ class AggregationComposerTests(unittest.IsolatedAsyncioTestCase):
             async def ainvoke(self, _messages: list) -> dict:
                 return {
                     "response": "첫 번째 결과와 두 번째 결과를 함께 안내합니다.",
-                    "source_ids": ["result-1", "result-2"],
                 }
 
         class Provider:
@@ -467,6 +529,7 @@ class AggregationComposerTests(unittest.IsolatedAsyncioTestCase):
             "response": "첫 번째 결과\n\n두 번째 결과",
             "step_id": "intro",
             "action": None,
+            "presentation_entry_status": "succeeded",
         }
         with patch("core.llm.llm", Provider()):
             composed = await compose_aggregate_response(
@@ -479,13 +542,13 @@ class AggregationComposerTests(unittest.IsolatedAsyncioTestCase):
             composed["response"],
             "첫 번째 결과와 두 번째 결과를 함께 안내합니다.",
         )
+        self.assertEqual(composed["presentation_entry_status"], "succeeded")
 
     async def test_composer_new_number_falls_back_to_deterministic_join(self) -> None:
         class Runnable:
             async def ainvoke(self, _messages: list) -> dict:
                 return {
                     "response": "검증되지 않은 999원을 추가합니다.",
-                    "source_ids": ["result-1", "result-2"],
                 }
 
         class Provider:
@@ -511,7 +574,6 @@ class AggregationComposerTests(unittest.IsolatedAsyncioTestCase):
             async def ainvoke(self, _messages: list) -> dict:
                 return {
                     "response": "100원 결과만 안내합니다.",
-                    "source_ids": ["result-1", "result-2"],
                 }
 
         class Provider:

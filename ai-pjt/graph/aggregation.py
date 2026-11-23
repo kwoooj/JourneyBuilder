@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
 import logging
+from math import isfinite
 import re
 from typing import Any
 
@@ -12,12 +14,25 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from core.model_boundary import ModelPurpose, prompt_messages, secure_ainvoke
 from core.observability_masking import masked_exception_fields
+from graph.counseling import EXECUTION_CLAIM, INTERNAL_OR_LINK, WRITTEN_QUANTITY, counseling_evidence
 from prompts import get_prompt
 from tools.output_policy import validate_form_update_contract
 
 
 logger = logging.getLogger(__name__)
 _NUMBER_TOKEN = re.compile(r"(?<![A-Za-z0-9])[-+]?\d[\d,.]*(?:%|원|개월|년)?")
+_MEANING_CONDITION = re.compile(
+    r"저장|승인|제안|확인|적용|완료|변경안|반영|수정|삭제|추가|않|없|아니|경우|하면|부터|까지|이상|이하|초과|미만"
+)
+
+
+def _protected_sentences(response: str) -> list[str]:
+    """Financial values and material conditions are not a copy editor's decision."""
+    return [
+        sentence.strip()
+        for sentence in re.split(r"(?<=[.!?。])\s+|\n+", response)
+        if sentence.strip() and (_NUMBER_TOKEN.search(sentence) or _MEANING_CONDITION.search(sentence))
+    ]
 
 AggregateComposer = Callable[..., Awaitable[dict[str, Any]]]
 
@@ -26,7 +41,6 @@ class AggregatorModelOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     response: str = Field(min_length=1)
-    source_ids: list[str]
 
 
 def failure_response(
@@ -77,7 +91,9 @@ def aggregate_task_results(
     responses: list[str] = []
     form_changes: list[Mapping[str, Any]] = []
     reviews: list[dict[str, Any]] = []
+    elicitations: list[dict[str, Any]] = []
     completed_count = 0
+    direct_chart_response: str | None = None
 
     for task in tasks:
         if not isinstance(task, Mapping):
@@ -98,11 +114,15 @@ def aggregate_task_results(
 
         if isinstance(result.get("review"), Mapping):
             reviews.append(deepcopy(dict(result["review"])))
+        if isinstance(result.get("elicitation"), Mapping):
+            elicitations.append(deepcopy(dict(result["elicitation"])))
 
         response = result.get("response")
         artifact = result.get("artifact")
         if isinstance(response, str) and response.strip():
             responses.append(response.strip())
+            if task.get("type") == "interpret_chart":
+                direct_chart_response = response
         elif isinstance(artifact, Mapping) and artifact.get("type") == "text_response":
             text = artifact.get("text")
             if isinstance(text, str) and text.strip():
@@ -124,14 +144,24 @@ def aggregate_task_results(
     elif tasks and completed_count == 0:
         responses.append(failure_response("all_tasks_failed"))
 
+    response_text = (
+        direct_chart_response
+        if direct_chart_response is not None
+        and len(tasks) == 1 and completed_count == 1 and outcome_reason is None
+        else "\n\n".join(_deduplicate(responses))
+    )
     output = {
-        "response": "\n\n".join(_deduplicate(responses))
+        "response": response_text
         or "요청을 처리할 수 있는 결과를 만들지 못했습니다. 내용을 확인해 다시 요청해 주세요.",
         "step_id": step_id,
         "action": action,
     }
     if len(reviews) == 1:
         output["review"] = reviews[0]
+    if elicitations:
+        if len(elicitations) != 1 or len(tasks) != 1 or completed_count != 1:
+            raise ValueError("mindset collection requires one successful task")
+        output["elicitation"] = elicitations[0]
     return validate_form_update_contract({
         "step_id": step_id,
         "output": output,
@@ -143,46 +173,73 @@ async def compose_aggregate_response(
     output: Mapping[str, Any],
     step_id: str,
     field_registry: list[dict[str, Any]],
+    question: str = "",
+    conversation_context: Mapping[str, Any] | None = None,
+    task_types: Sequence[str] = (),
+    counseling_retriever: Any = None,
+    timeout_seconds: float = 12.0,
 ) -> dict[str, Any]:
-    """Naturalize multiple verified text blocks without changing structures."""
+    """Rewrite once after optional counseling retrieval, preserving verified facts."""
 
     response = output.get("response")
-    if not isinstance(response, str):
+    if not isinstance(response, str) or not response.strip():
         return deepcopy(dict(output))
-    blocks = [block.strip() for block in response.split("\n\n") if block.strip()]
-    if len(blocks) < 2:
-        return deepcopy(dict(output))
-    prompt = get_prompt("aggregator.compose")
-
     from core.llm import llm
 
-    source_blocks = [
-        {"source_id": f"result-{index + 1}", "text": block}
-        for index, block in enumerate(blocks)
-    ]
-    source_ids = [block["source_id"] for block in source_blocks]
     try:
-        runnable = llm.with_structured_output(AggregatorModelOutput)
-        raw = await secure_ainvoke(
-            runnable,
-            prompt_messages(prompt, {
-                "step_id": step_id,
-                "response_blocks": source_blocks,
-            }),
-            purpose=ModelPurpose.AGGREGATOR,
-            operation_name="aggregator.compose",
-            sensitive_payload={"response_blocks": source_blocks},
-            prompt=prompt,
-        )
+        if counseling_retriever is not None and (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not isfinite(timeout_seconds)
+            or not 0 < timeout_seconds <= 30
+        ):
+            raise ValueError("invalid counseling composition timeout")
+        async with asyncio.timeout(timeout_seconds if counseling_retriever is not None else None):
+            context, evidence = ({}, [])
+            if counseling_retriever is not None:
+                context, evidence = await counseling_evidence(
+                    question=question,
+                    conversation_context=conversation_context or {},
+                    task_types=task_types,
+                    retriever=counseling_retriever,
+                )
+            prompt = get_prompt("aggregator.counseling") if evidence else get_prompt("aggregator.compose")
+            payload = (
+                {"answer": response, "question": question, "conversation_context": context,
+                 "evidence": evidence}
+                if evidence else {"answer": response}
+            )
+            raw = await secure_ainvoke(
+                llm.with_structured_output(AggregatorModelOutput),
+                prompt_messages(prompt, payload, step_id=step_id),
+                purpose=ModelPurpose.AGGREGATOR,
+                operation_name=prompt.prompt_id,
+                sensitive_payload=(
+                    {"answer": response, "question": question, "conversation_context": context}
+                    if evidence else {"answer": response}
+                ),
+                prompt=prompt,
+            )
         composed = (
             raw
             if isinstance(raw, AggregatorModelOutput)
             else AggregatorModelOutput.model_validate(raw)
         )
-        if composed.source_ids != source_ids:
-            raise ValueError("aggregator omitted or reordered source blocks")
         if _NUMBER_TOKEN.findall(composed.response) != _NUMBER_TOKEN.findall(response):
             raise ValueError("aggregator changed verified numeric tokens or order")
+        if evidence:
+            if composed.response.strip().startswith(response.strip()) and composed.response.strip() != response.strip():
+                raise ValueError("aggregator appended counseling instead of revising the answer")
+            protected = _protected_sentences(response)
+            actual = _protected_sentences(composed.response)
+            remaining = iter(actual)
+            if any(not any(item == expected for item in remaining) for expected in protected):
+                raise ValueError("aggregator changed a verified condition or approval statement")
+            for pattern in (WRITTEN_QUANTITY, EXECUTION_CLAIM, INTERNAL_OR_LINK):
+                if pattern.findall(composed.response) != pattern.findall(response):
+                    raise ValueError("aggregator added a quantity, execution claim or internal reference")
+        elif _protected_sentences(composed.response) != _protected_sentences(response):
+            raise ValueError("aggregator changed a verified value, condition or approval statement")
         validation = validate_form_update_contract({
             "step_id": step_id,
             "output": {
@@ -251,14 +308,10 @@ def _merge_form_changes(
     merged_changes: list[dict[str, Any]] = []
     changes_by_key: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
     user_requested_values: list[bool] = []
-    confidences: list[float] = []
     has_alternatives = False
 
     for form_index, form_change in enumerate(form_changes):
         user_requested_values.append(form_change.get("user_requested") is True)
-        confidence = form_change.get("confidence")
-        if isinstance(confidence, (int, float)) and not isinstance(confidence, bool):
-            confidences.append(float(confidence))
 
         for change_index, raw_change in enumerate(form_change.get("changes", [])):
             if not isinstance(raw_change, Mapping):
@@ -280,7 +333,6 @@ def _merge_form_changes(
         "type": "form_change",
         "target": "draft_form",
         "user_requested": all(user_requested_values),
-        "confidence": min(confidences) if confidences else 0.0,
         "changes": merged_changes,
     }, has_alternatives
 

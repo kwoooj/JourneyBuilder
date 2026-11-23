@@ -395,6 +395,13 @@
   height: 18px;
 }
 
+.stream-progress-status {
+  margin: 0;
+  color: var(--color-text-secondary, #666);
+  font-size: 0.9rem;
+  line-height: 1.5;
+}
+
 .typing-dots span {
   width: 7px;
   height: 7px;
@@ -544,6 +551,10 @@
   flex-direction: column;
   padding: 16px 14px 14px;
   background: #e8e3d9;
+}
+
+.input-panel--tabular {
+  padding-inline: 18px;
 }
 
 .panel-header {

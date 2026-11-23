@@ -10,6 +10,7 @@ import logging
 from typing import Any
 
 from core.model_boundary import bind_model_call_recorder
+from core.model_contracts import ModelOutputBlockedError
 from core.field_registry import load_field_registry
 from core.monitoring import OperationStage, OperationStatus
 from core.operation_observation import bind_operation_recorder
@@ -76,6 +77,8 @@ async def execute_route_plan(
     request_id: str,
     instrumentation: BoundRuntimeInstrumentation,
     response_composer: AggregateComposer | None = None,
+    question: str = "",
+    conversation_context: Mapping[str, Any] | None = None,
 ) -> ExecutionReport:
     """Run validated tasks in source order and pass only explicit bindings.
 
@@ -223,10 +226,12 @@ async def execute_route_plan(
                 "bindings": deepcopy(task_bindings),
             },
             "message": str(task.get("description", "")),
+            "user_message": question,
             "step_id": step_id,
             "customer_info": deepcopy(dict(customer_info)),
             "chart_payload": deepcopy(plan.get("chart_payload")),
             "request_mode": plan.get("request_mode", "chat"),
+            "elicitation_state": deepcopy(plan.get("elicitation_state")),
             "conversation_context": deepcopy(plan.get("conversation_context", {})),
         }
         observable_execution_input = {
@@ -236,9 +241,8 @@ async def execute_route_plan(
             "customer_info": deepcopy(dict(customer_info)),
             "task_input": deepcopy(execution_input["task_input"]),
         }
-        if executor_kind == "tool":
-            execution_input["tool_call_budget"] = tool_call_budget
-            execution_input["tool_audit_sink"] = instrumentation.record_tool_audit
+        execution_input["tool_call_budget"] = tool_call_budget
+        execution_input["tool_audit_sink"] = instrumentation.record_tool_audit
         operation_started = instrumentation.elapsed_ms(task_span)
         try:
             if executor_kind == "tool":
@@ -263,6 +267,15 @@ async def execute_route_plan(
                             instrumentation.record_prompt_invocation
                         ):
                             raw_result = await executor(execution_input)
+        except ModelOutputBlockedError as error:
+            error_identity = exception_identity_fields(error)
+            instrumentation.fail(
+                task_span,
+                reason_code="policy_blocked",
+                output={"status": "failed", "reason_code": "policy_blocked"},
+                **error_identity,
+            )
+            raise
         except Exception as error:
             # 이 except 는 사용자에게 executor_error 안내문만 남기므로, 여기서 기록하지
             # 않으면 배포본에서 원인을 되짚을 수 있는 흔적이 전혀 남지 않는다.
@@ -390,6 +403,18 @@ async def execute_route_plan(
                 else None
             ),
         )
+        if plan.get("request_mode") == "presentation_entry":
+            output = {
+                **output,
+                "presentation_entry_status": (
+                    "succeeded"
+                    if any(
+                        result.get("status") == "completed"
+                        for result in task_results.values()
+                    )
+                    else "failed"
+                ),
+            }
         has_execution_failure = any(
             result.get("status") != "completed"
             for result in task_results.values()
@@ -398,16 +423,25 @@ async def execute_route_plan(
             response_composer is not None
             and not has_execution_failure
             and plan.get("outcome_reason") is None
+            and plan.get("request_mode") != "mindset_elicitation"
+            and not any(
+                isinstance(task, Mapping) and task.get("type") == "interpret_chart"
+                for task in aggregate_tasks
+            )
         ):
-            with bind_model_call_recorder(instrumentation.record_model_call):
-                with bind_prompt_trace_sink(
-                    instrumentation.record_prompt_invocation
-                ):
-                    output = await response_composer(
-                        output=output,
-                        step_id=step_id,
-                        field_registry=field_registry,
-                    )
+            with (
+                bind_operation_recorder(instrumentation.record_operation),
+                bind_model_call_recorder(instrumentation.record_model_call),
+                bind_prompt_trace_sink(instrumentation.record_prompt_invocation),
+            ):
+                output = await response_composer(
+                    output=output,
+                    step_id=step_id,
+                    field_registry=field_registry,
+                    question=question,
+                    conversation_context=deepcopy(dict(conversation_context or {})),
+                    task_types=tuple(str(task.get("type", "")) for task in aggregate_tasks),
+                )
     except Exception as error:
         logger.error(
             "aggregation raised",

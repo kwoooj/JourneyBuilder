@@ -5,7 +5,9 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 import logging
+import re
 from time import perf_counter
 from typing import Any, TypeVar
 
@@ -51,6 +53,14 @@ _MODEL_CALL_RECORDER: ContextVar[ModelCallRecorder | None] = ContextVar(
 logger = logging.getLogger(__name__)
 
 
+class _PromptMessages(list[Any]):
+    """Keep trusted structure until masking; only plain messages reach a provider."""
+
+    def __init__(self, messages: list[Any], payload: Mapping[str, Any]) -> None:
+        super().__init__(messages)
+        self.payload = deepcopy(dict(payload))
+
+
 def secure_system_prompt(role_prompt: str) -> str:
     if not isinstance(role_prompt, str) or not role_prompt.strip():
         raise ValueError("role_prompt must be a non-empty string")
@@ -59,16 +69,23 @@ def secure_system_prompt(role_prompt: str) -> str:
     return f"{DATA_HANDLING_PROMPT}\n{role_prompt.strip()}"
 
 
-def prompt_messages(prompt: PromptSpec, payload: Mapping[str, Any]) -> list[Any]:
+def prompt_messages(
+    prompt: PromptSpec, payload: Mapping[str, Any], *, step_id: str | None = None,
+) -> list[Any]:
     """Render a static System message and schema-checked readable sections."""
 
     from langchain_core.messages import HumanMessage, SystemMessage
+    from prompts.screens import screen_context
+
+    active_step = step_id if step_id is not None else payload.get("step_id")
+    if active_step is not None:
+        payload = {**payload, "screen_context": screen_context(active_step)}
 
     human_content = render_prompt_payload(prompt, payload)
-    return [
+    return _PromptMessages([
         SystemMessage(content=secure_system_prompt(prompt.system_text)),
         HumanMessage(content=human_content),
-    ]
+    ], payload)
 
 
 def mask_model_payload(
@@ -132,10 +149,21 @@ def secure_invoke(
         sensitive_payload=sensitive_payload,
         policy=policy,
     )
+    from core.model_measurement import ModelMeasurement
+    measurement = ModelMeasurement()
+    result = None
     started = perf_counter()
+    _record_model_call(purpose=purpose, operation_name=operation_name,
+                       status="started", duration_ms=0, input=observation_input,
+                       output=None, prompt=prompt, measurement=measurement)
     try:
-        result = runnable.invoke(safe_messages)
-        block_forbidden_output(result)
+        with measurement:
+            result = runnable.invoke(safe_messages)
+        block_forbidden_output(
+            result,
+            purpose=purpose,
+            operation_name=operation_name,
+        )
     except Exception as error:
         _record_model_call(
             purpose=purpose,
@@ -146,6 +174,8 @@ def secure_invoke(
             output={"status": "failed"},
             prompt=prompt,
             error=error,
+            measurement=measurement,
+            response=result,
         )
         _emit_prompt_invocation(prompt, purpose, started, error=error)
         raise
@@ -161,6 +191,8 @@ def secure_invoke(
             policy=policy,
         ),
         prompt=prompt,
+        measurement=measurement,
+        response=result,
     )
     _emit_prompt_invocation(prompt, purpose, started)
     return result
@@ -176,6 +208,7 @@ def secure_structured_invoke(
     sensitive_payload: Any | None = None,
     max_attempts: int = 2,
     prompt: PromptSpec | None = None,
+    method: str | None = None,
 ) -> StructuredModel:
     """Invoke a provider-enforced schema with one bounded retry by default.
 
@@ -194,7 +227,8 @@ def secure_structured_invoke(
         raise ValueError("max_attempts must be between 1 and 2")
 
     try:
-        runnable = model.with_structured_output(schema)
+        options = {"method": method} if method is not None else {}
+        runnable = model.with_structured_output(schema, **options)
     except Exception as error:  # noqa: BLE001 - normalize provider adapters
         raise StructuredModelOutputError(
             "model does not support the required structured-output contract"
@@ -242,11 +276,23 @@ async def secure_ainvoke(
         sensitive_payload=sensitive_payload,
         policy=policy,
     )
+    from asyncio import CancelledError
+    from core.model_measurement import ModelMeasurement
+    measurement = ModelMeasurement()
+    result = None
     started = perf_counter()
+    _record_model_call(purpose=purpose, operation_name=operation_name,
+                       status="started", duration_ms=0, input=observation_input,
+                       output=None, prompt=prompt, measurement=measurement)
     try:
-        result = await runnable.ainvoke(safe_messages)
-        block_forbidden_output(result)
-    except Exception as error:
+        with measurement:
+            result = await runnable.ainvoke(safe_messages)
+        block_forbidden_output(
+            result,
+            purpose=purpose,
+            operation_name=operation_name,
+        )
+    except (Exception, CancelledError) as error:
         _record_model_call(
             purpose=purpose,
             operation_name=operation_name,
@@ -256,6 +302,8 @@ async def secure_ainvoke(
             output={"status": "failed"},
             prompt=prompt,
             error=error,
+            measurement=measurement,
+            response=result,
         )
         _emit_prompt_invocation(prompt, purpose, started, error=error)
         raise
@@ -271,6 +319,8 @@ async def secure_ainvoke(
             policy=policy,
         ),
         prompt=prompt,
+        measurement=measurement,
+        response=result,
     )
     _emit_prompt_invocation(prompt, purpose, started)
     return result
@@ -413,6 +463,8 @@ def _record_model_call(
     output: Any,
     prompt: PromptSpec | None,
     error: BaseException | None = None,
+    measurement: Any = None,
+    response: Any = None,
 ) -> None:
     recorder = _MODEL_CALL_RECORDER.get()
     if recorder is None:
@@ -452,6 +504,7 @@ def _record_model_call(
             error_code=(type(error).__name__ if error is not None else None),
             **prompt_metadata,
             **error_identity,
+            **(measurement.fields(response) if measurement is not None else {}),
         )
     except Exception:
         # Telemetry must never alter model-call behavior.
@@ -484,6 +537,7 @@ def _prepare_call(
     key = _runtime_key()
     policy = MaskingPolicy(pseudonym_key=key)
     replacements: tuple[tuple[str, str], ...] = ()
+    numeric_tokens: dict[str, str] = {}
     if sensitive_payload is not None:
         safe_payload = mask_model_payload(
             sensitive_payload,
@@ -491,6 +545,18 @@ def _prepare_call(
             pseudonym_key=key,
         )
         replacements = _replacement_pairs(sensitive_payload, safe_payload)
+        if isinstance(messages, _PromptMessages) and prompt is not None:
+            protected_payload, numeric_tokens = _protect_model_numbers(
+                messages.payload,
+                sensitive_payload=sensitive_payload,
+                safe_sensitive_payload=safe_payload,
+                purpose=purpose,
+                key=key,
+                original_content=message_list[1].content,
+            )
+            message_list[1] = _copy_message(
+                message_list[1], render_prompt_payload(prompt, protected_payload)
+            )
     return [
         _copy_message(
             message,
@@ -498,6 +564,7 @@ def _prepare_call(
                 getattr(message, "content", ""),
                 policy=policy,
                 replacements=replacements,
+                numeric_tokens=numeric_tokens,
             ),
         )
         for message in message_list
@@ -574,6 +641,7 @@ def _mask_message_content(
     *,
     policy: MaskingPolicy,
     replacements: tuple[tuple[str, str], ...],
+    numeric_tokens: Mapping[str, str] | None = None,
 ) -> Any:
     replaced = _replace_literals(content, replacements)
     masked = mask_payload(
@@ -581,7 +649,75 @@ def _mask_message_content(
         sink=MaskingSink.MODEL_INPUT,
         policy=policy,
     )["content"]
-    return redact_direct_text(masked)
+    result = redact_direct_text(masked)
+    if isinstance(result, str):
+        for token, original in (numeric_tokens or {}).items():
+            result = result.replace(token, original)
+    return result
+
+
+_MONEY_LITERAL = re.compile(r"(?<![\d.])\d[\d,]*(?:\.\d+)?(?=\s*(?:원|달러|KRW|USD)(?![A-Za-z]))")
+_IDENTIFIER_CONTEXT = re.compile(
+    r"계좌|전화|휴대폰|연락처|주민|식별|이름|성명|account|phone|contact|identifier|resident|name|token|secret|password",
+    re.IGNORECASE,
+)
+
+
+def _protect_model_numbers(
+    payload: Mapping[str, Any], *, sensitive_payload: Any,
+    safe_sensitive_payload: Any, purpose: ModelPurpose, key: bytes, original_content: str,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Preserve allowed business numbers without unmasking identifier occurrences."""
+
+    allowed: set[str] = set()
+
+    def collect(raw: Any, safe: Any, path: MaskingPath = ()) -> None:
+        if isinstance(raw, Mapping) and isinstance(safe, Mapping):
+            for name, value in raw.items():
+                collect(value, safe.get(name), (*path, name))
+        elif isinstance(raw, (list, tuple)) and isinstance(safe, (list, tuple)):
+            for index, (value, sanitized) in enumerate(zip(raw, safe)):
+                collect(value, sanitized, (*path, index))
+        elif raw == safe and any(path[:len(prefix)] == prefix for prefix in ALLOWED_INPUT_PREFIXES[purpose]):
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                allowed.add(str(raw))
+            elif isinstance(raw, str):
+                allowed.update(match.group().replace(",", "") for match in _MONEY_LITERAL.finditer(raw))
+
+    collect(sensitive_payload, safe_sensitive_payload)
+    safe_input = mask_model_payload(payload, purpose=purpose, pseudonym_key=key)
+    tokens: dict[str, str] = {}
+    prefix = "\x00RWALLOWEDNUMBER"
+    while prefix in original_content:
+        prefix += "X"
+
+    def protect(text: str) -> str:
+        token = f"{prefix}{len(tokens)}\x00"
+        tokens[token] = text
+        return token
+
+    def visit(raw: Any, safe: Any, path: MaskingPath = ()) -> Any:
+        if isinstance(raw, Mapping) and isinstance(safe, Mapping):
+            return {name: visit(value, safe.get(name), (*path, name)) for name, value in raw.items()}
+        if isinstance(raw, list) and isinstance(safe, list):
+            return [visit(value, sanitized, (*path, index)) for index, (value, sanitized) in enumerate(zip(raw, safe))]
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return protect(str(raw)) if raw == safe and str(raw) in allowed else raw
+        if isinstance(raw, str) and path and path[-1] in {
+            "message", "question", "answer", "text", "reference", "description",
+        }:
+            # Treat each line separately so a financial value cannot authorize
+            # a matching phone/account number in another line of the request.
+            return "\n".join(
+                line if _IDENTIFIER_CONTEXT.search(line) else _MONEY_LITERAL.sub(
+                    lambda match: protect(match.group())
+                    if match.group().replace(",", "") in allowed else match.group(),
+                    line,
+                ) for line in raw.split("\n")
+            )
+        return raw
+
+    return visit(payload, safe_input), tokens
 
 
 def _replace_literals(
